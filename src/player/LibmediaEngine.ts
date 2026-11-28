@@ -578,15 +578,19 @@ export class LibmediaEngine implements PlayerEngine {
   }
 
   private subtitleTimelineOffset(player=this.player):number{
-    if(!player||typeof player.isHls!=='function'||!player.isHls())return 0;
-    const external=(player.getExternalSubtitle() as {streamId?:number}[]).some(track=>track.streamId===player.getSelectedSubtitleStreamId());
-    if(!external)return 0;
-    const streams=player.getStreams();
-    const selected=streams.find(stream=>stream.id===player.getSelectedAudioStreamId())||streams.find(stream=>stream.id===player.getSelectedVideoStreamId());
-    const start=selected?.startTime,base=selected?.timeBase;
-    if(start==null||start===-9223372036854775808n||!base?.den)return 0;
-    const seconds=Number(start)*base.num/base.den;
-    return Number.isFinite(seconds)?seconds:0;
+    try{
+      if(!player||typeof player.isHls!=='function'||!player.isHls())return 0;
+      const external=(player.getExternalSubtitle() as {streamId?:number}[]).some(track=>track.streamId===player.getSelectedSubtitleStreamId());
+      if(!external)return 0;
+      const streams=player.getStreams();
+      const selected=streams.find(stream=>stream.id===player.getSelectedAudioStreamId())||streams.find(stream=>stream.id===player.getSelectedVideoStreamId());
+      const start=selected?.startTime,base=selected?.timeBase;
+      if(start==null||start===-9223372036854775808n||!base?.den)return 0;
+      const seconds=Number(start)*base.num/base.den;
+      return Number.isFinite(seconds)?seconds:0;
+    }catch{
+      return 0;
+    }
   }
 
   private applySubtitleDelay(player=this.player):void{
@@ -633,6 +637,16 @@ export class LibmediaEngine implements PlayerEngine {
     return this.cachedTracks.video;
   }
 
+  private safeDurationSeconds(player: AVPlayer | null = this.player): number {
+    if (!player) return 0;
+    try {
+      const durationMs = Number(player.getDuration());
+      return durationMs > 0 && Number.isFinite(durationMs) ? durationMs / 1000 : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   getDiagnostics(): DiagnosticsStats {
     if (!this.player) {
       return {
@@ -644,10 +658,14 @@ export class LibmediaEngine implements PlayerEngine {
       };
     }
 
-    const durationMs = Number(this.player.getDuration());
-    const duration = durationMs > 0 ? durationMs / 1000 : 0;
-    const currentMs = Number(this.player.currentTime);
-    const currentTime = currentMs > 0 ? currentMs / 1000 : 0;
+    const duration = this.safeDurationSeconds(this.player);
+    let currentTime = 0;
+    try {
+      const currentMs = Number(this.player.currentTime);
+      currentTime = currentMs > 0 && Number.isFinite(currentMs) ? currentMs / 1000 : 0;
+    } catch {
+      currentTime = 0;
+    }
 
     let decoderPath: DiagnosticsStats['decoderPath'] = 'unknown';
     try {
@@ -679,12 +697,27 @@ export class LibmediaEngine implements PlayerEngine {
     const videoTime = activeVideo && statsObj?.videoCurrentTime != null
       && statsObj.videoCurrentTime >= 0n ? Number(statsObj.videoCurrentTime) : undefined;
 
-    const streamStartTimes=this.player.getStreams().filter(stream=>['audio','video','subtitle'].includes(stream.mediaType.toLowerCase())).map(stream=>{
-      const value=stream.startTime;
-      const seconds=value==null||value===-9223372036854775808n||!stream.timeBase?.den?null:Number(value)*stream.timeBase.num/stream.timeBase.den;
-      return {type:stream.mediaType.toLowerCase(),id:stream.id,startSeconds:seconds!=null&&Number.isFinite(seconds)?seconds:null};
-    });
-    const externalSubtitleSelected=(this.player.getExternalSubtitle() as {streamId?:number}[]).some(track=>track.streamId===this.player!.getSelectedSubtitleStreamId());
+    let streamStartTimes: DiagnosticsStats['streamStartTimes'] = [];
+    try {
+      const streams = this.player.getStreams();
+      if (Array.isArray(streams)) {
+        streamStartTimes = streams.filter(stream => ['audio', 'video', 'subtitle'].includes(stream.mediaType.toLowerCase())).map(stream => {
+          const value = stream.startTime;
+          const seconds = value == null || value === -9223372036854775808n || !stream.timeBase?.den ? null : Number(value) * stream.timeBase.num / stream.timeBase.den;
+          return { type: stream.mediaType.toLowerCase(), id: stream.id, startSeconds: seconds != null && Number.isFinite(seconds) ? seconds : null };
+        });
+      }
+    } catch {
+      streamStartTimes = [];
+    }
+
+    let externalSubtitleSelected = false;
+    try {
+      const selectedSubtitleId = this.player.getSelectedSubtitleStreamId();
+      externalSubtitleSelected = (this.player.getExternalSubtitle() as { streamId?: number }[]).some(track => track.streamId === selectedSubtitleId);
+    } catch {
+      externalSubtitleSelected = false;
+    }
     return {
       streamStartTimes,externalSubtitleSelected,subtitleDelaySeconds:this.currentSubtitleDelay,subtitleTimelineOffsetSeconds:this.subtitleTimelineOffset(),
       currentTime,
@@ -770,10 +803,9 @@ export class LibmediaEngine implements PlayerEngine {
 
     this.player.on(Events.LOADED, () => {
       if(!current())return;
-      const durationMs = Number(this.player?.getDuration() ?? 0);
       this.emitState({
         status: 'loaded',
-        duration: durationMs > 0 ? durationMs / 1000 : 0,
+        duration: this.safeDurationSeconds(player),
       });
     });
 
@@ -818,7 +850,7 @@ export class LibmediaEngine implements PlayerEngine {
     this.player.on(Events.TIME, (pts: bigint) => {
       if(!current())return;
       const curSec = Number(pts) / 1000;
-      const durSec = Number(this.player?.getDuration() ?? 0) / 1000;
+      const durSec = this.safeDurationSeconds(player);
       this.events.onTimeUpdate?.(curSec, durSec);
       this.emitState({
         currentTime: curSec,

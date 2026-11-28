@@ -763,3 +763,46 @@ test('failed track or quality switch marks error recoverable without leaving pla
     await engine.destroy();
   }
 });
+
+test('getDiagnostics returns safe defaults without masking the original load error when streams are unavailable', async () => {
+  const originalLoad = MockAVPlayer.prototype.load;
+  const originalGetDuration = MockAVPlayer.prototype.getDuration;
+  const originalGetStreams = MockAVPlayer.prototype.getStreams;
+  const originalGetExternalSubtitle = MockAVPlayer.prototype.getExternalSubtitle;
+  const streamsError = new TypeError("Cannot read properties of undefined (reading 'streams')");
+  MockAVPlayer.prototype.getDuration = function () { throw streamsError; };
+  MockAVPlayer.prototype.getStreams = function () { throw streamsError; };
+  MockAVPlayer.prototype.getExternalSubtitle = function () { throw streamsError; };
+  MockAVPlayer.prototype.load = async () => { throw new Error('open stream failed: Http code invalid, 403'); };
+
+  const engine = new LibmediaEngine();
+  const state = {};
+  const diagnosticsOnError = [];
+  engine.attach({});
+  engine.setEventListeners({
+    onStateChange: (partial) => Object.assign(state, partial),
+    onError: () => {
+      diagnosticsOnError.push(engine.getDiagnostics());
+    },
+  });
+  try {
+    await assert.rejects(
+      engine.load({ id: 'open-fail-403', source: 'https://test.invalid/master.m3u8' }),
+      /open stream failed: Http code invalid, 403/,
+    );
+    assert.equal(state.status, 'error');
+    assert.match(state.error.message, /Http code invalid, 403/);
+    assert.equal(diagnosticsOnError.length, 1);
+    assert.equal(diagnosticsOnError[0].duration, 0);
+    assert.equal(diagnosticsOnError[0].currentTime, 0);
+    assert.deepEqual(diagnosticsOnError[0].streamStartTimes, []);
+    assert.equal(diagnosticsOnError[0].externalSubtitleSelected, false);
+    assert.equal(diagnosticsOnError[0].subtitleTimelineOffsetSeconds, 0);
+  } finally {
+    MockAVPlayer.prototype.load = originalLoad;
+    MockAVPlayer.prototype.getDuration = originalGetDuration;
+    MockAVPlayer.prototype.getStreams = originalGetStreams;
+    MockAVPlayer.prototype.getExternalSubtitle = originalGetExternalSubtitle;
+    await engine.destroy();
+  }
+});
