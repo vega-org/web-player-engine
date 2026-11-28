@@ -24,8 +24,9 @@ const mockUrl = dataUrl(`
   ].map(key => [key, key]));
   export default class AVPlayer {
     static latest;
-    constructor() {
+    constructor(options = {}) {
       AVPlayer.latest = this;
+      this.options = options;
       this.events = new Map();
       this.streams = [];
       this.audioId = this.videoId = this.subtitleId = -1;
@@ -623,4 +624,142 @@ test('zero-based external subtitles compensate HLS audio timestamp origin withou
   player.getExternalSubtitle=()=>[{streamId:72}];player.isHls=()=>false;
   engine.setSubtitleDelay(0);assert.equal(player.subtitleDelay,0);
  }finally{await engine.destroy();}
+});
+
+test('load rejects and emits error state when initial playback fails', async () => {
+  const originalPlay = MockAVPlayer.prototype.play;
+  MockAVPlayer.nextStreams = tracks;
+  MockAVPlayer.prototype.play = async () => { throw new Error('Initial decoder startup failed'); };
+  const engine = new LibmediaEngine();
+  const state = {};
+  const errors = [];
+  engine.attach({});
+  engine.setEventListeners({
+    onStateChange: (partial) => Object.assign(state, partial),
+    onError: (error) => errors.push(error),
+  });
+  try {
+    await assert.rejects(engine.load({ id: 'fail-play', source: 'https://test.invalid/sample.mkv' }), /Initial decoder startup failed/);
+    assert.equal(state.status, 'error');
+    assert.equal(errors.length, 1);
+    assert.match(state.error.message, /Initial decoder startup failed/);
+  } finally {
+    MockAVPlayer.prototype.play = originalPlay;
+    await engine.destroy();
+  }
+});
+
+test('Events.LOADED does not emit unselected tracks before play initializes defaults', async () => {
+  const originalPlay = MockAVPlayer.prototype.play;
+  MockAVPlayer.nextStreams = tracks;
+  const emissions = [];
+  MockAVPlayer.prototype.play = async function () {
+    emissions.push(['before-play', this.streams.length]);
+    return originalPlay.call(this);
+  };
+  const engine = new LibmediaEngine();
+  engine.attach({});
+  engine.setEventListeners({
+    onStateChange: (partial) => {
+      if (partial.subtitleTracks?.length) {
+        emissions.push(['subtitleTracks', partial.subtitleTracks.map((t) => [t.id, t.selected])]);
+      }
+    },
+  });
+  try {
+    await engine.load({ id: 'loaded-order', source: 'https://test.invalid/sample.mkv' });
+    const subEmissions = emissions.filter(([kind]) => kind === 'subtitleTracks');
+    assert.ok(subEmissions.length >= 1);
+    assert.deepEqual(subEmissions[0][1], [[72, true]]);
+  } finally {
+    MockAVPlayer.prototype.play = originalPlay;
+    await engine.destroy();
+  }
+});
+
+test('HLS audio switch rejects empty rendition list without passing stream ID as rendition index', async () => {
+  const { engine, player, state } = await loaded();
+  try {
+    player.isHls = () => true;
+    player.isDash = () => false;
+    player.getAudioList = async () => ({ list: [], selectedIndex: -1 });
+    const calls = [];
+    player.selectAudio = async (id) => { calls.push(id); };
+    await engine.selectAudioTrack(99);
+    assert.deepEqual(calls, []);
+    assert.match(state.error.message, /no selectable audio renditions/);
+    assert.equal(state.error.recoverable, true);
+  } finally {
+    await engine.destroy();
+  }
+});
+
+test('MSE audio switch incompatibility falls back to decoder mode preserving position and selection', async () => {
+  MockAVPlayer.nextStreams = tracks;
+  const players = [];
+  const originalLoad = MockAVPlayer.prototype.load;
+  const originalSelectAudio = MockAVPlayer.prototype.selectAudio;
+  const originalSeek = MockAVPlayer.prototype.seek;
+  const originalIsMse = MockAVPlayer.prototype.isMSE;
+  MockAVPlayer.prototype.load = async function (source, options) {
+    players.push(this);
+    await originalLoad.call(this, source, options);
+  };
+  MockAVPlayer.prototype.isMSE = function () {
+    return !this.options?.checkUseMSE;
+  };
+  MockAVPlayer.prototype.selectAudio = async function (id) {
+    if (this.isMSE() && id === 99) {
+      throw new Error('select audio stream(3) not support mse');
+    }
+    return originalSelectAudio.call(this, id);
+  };
+  const engine = new LibmediaEngine();
+  const state = {};
+  const errors = [];
+  engine.attach({});
+  engine.setEventListeners({
+    onStateChange: (partial) => Object.assign(state, partial),
+    onError: (error) => errors.push(error),
+  });
+  try {
+    await engine.load({ id: 'mse-fallback', source: 'https://test.invalid/dual.mkv' });
+    players[0].currentTime = 42000n;
+    await engine.selectAudioTrack(99);
+    assert.equal(players.length, 2);
+    assert.equal(typeof players[1].options.checkUseMSE, 'function');
+    assert.equal(players[1].options.checkUseMSE([]), false);
+    assert.equal(state.selectedAudioTrackId, 99);
+    assert.equal(players[1].currentTime, 42000n);
+    assert.equal(errors.length, 0);
+  } finally {
+    MockAVPlayer.prototype.load = originalLoad;
+    MockAVPlayer.prototype.selectAudio = originalSelectAudio;
+    MockAVPlayer.prototype.seek = originalSeek;
+    MockAVPlayer.prototype.isMSE = originalIsMse;
+    await engine.destroy();
+  }
+});
+
+test('failed track or quality switch marks error recoverable without leaving playing state', async () => {
+  const { engine, player, state } = await loaded({
+    streams: [
+      ...tracks,
+      { id: 88, index: 5, mediaType: 'Subtitle', metadata: { language: 'fra' }, codecparProxy: { codecId: 94225 } },
+    ],
+  });
+  try {
+    player.selectSubtitle = async () => { throw new Error('Subtitle reopen failed'); };
+    await engine.selectSubtitleTrack(88);
+    assert.match(state.error.message, /Subtitle reopen failed/);
+    assert.equal(state.error.recoverable, true);
+    player.isHls = () => true;
+    player.isDash = () => false;
+    player.getVideoList = async () => ({ list: [{ width: 1280, height: 720 }], selectedIndex: 0 });
+    await engine.selectQuality(99);
+    assert.equal(state.error.recoverable, true);
+    assert.equal(state.status, 'playing');
+  } finally {
+    await engine.destroy();
+  }
 });

@@ -71,3 +71,34 @@ if(!errorSource.includes(newWasmError)){
  if(errorSource.split(oldWasmError).length!==2)throw new Error('libmedia WASM error text patch does not match this version');
  fs.writeFileSync(file,errorSource.replace(oldWasmError,newWasmError));
 }
+
+// Proxy URLs such as /api/proxy/media?token=... have an extensionless basename,
+// which 1.3.1 treats as extension ".media" instead of sniffing #EXTM3U / <MPD.
+let urlSource=fs.readFileSync(file,'utf8');
+const oldSniff='l=i||o.qg(e).file.split(".").pop(),l&&!s.zy(d,l)||!/^https?/.test(u)||(l=await async function(e){';
+const newSniff='l=(i||(o.qg(e).file.includes(".")?o.qg(e).file.split(".").pop():"")).toLowerCase(),l&&!s.zy(d,l)&&(l in r.$$||l in r.HR)||!/^https?/.test(u)||(l=await async function(e){';
+if(!urlSource.includes(newSniff)){
+ if(urlSource.split(oldSniff).length!==2)throw new Error('libmedia URL sniffing patch does not match this version');
+ urlSource=urlSource.replace(oldSniff,()=>newSniff);
+ fs.writeFileSync(file,urlSource);
+}
+
+// Allow selecting a supported subtitle stream even when play() did not
+// initialize a default subtitle renderer, and guard codec support on switches.
+let subSelectSource=fs.readFileSync(file,'utf8');
+const oldSubCheck='const t=this.formatContext.streams.find((t=>t.id===e));if(this.selectedSubtitleStream&&t&&3===n.f[15](t.codecpar)&&t!==this.selectedSubtitleStream){';
+const newSubCheck='const t=this.formatContext.streams.find((t=>t.id===e));if(this.selectedSubtitleStream&&this.subtitleRender&&t&&3===n.f[15](t.codecpar)&&this.isCodecIdSupported(n.f[15](t.codecpar+4),3)&&t!==this.selectedSubtitleStream){';
+const oldSubElse='}else P.z3(`call selectSubtitle failed, id: ${e}, taskId: ${this.taskId}`,Ce,4125)}';
+const newSubElse='}else if(!this.selectedSubtitleStream&&t&&3===n.f[15](t.codecpar)&&this.isCodecIdSupported(n.f[15](t.codecpar+4),3)&&(6===this.status||8===this.status||9===this.status)){if(10===this.status)return void P.R8(`player is changing now, taskId: ${this.taskId}`,Ce,4077);this.lastStatus=this.status,this.status=10,this.fire(Ae.CHANGING,[3,t.id,-1]);const i=this.externalSubtitleTasks.find((e=>e.streamId===t.id));await this.createSubtitleRender(t,i?i.taskId:this.subtitleTaskId||this.taskId),i&&await Le.DemuxerThread.seek(i.taskId,this.currentTime,8,t.index),this.subtitleRender&&this.subtitleRender.start(),this.status=this.lastStatus,this.fire(Ae.CHANGED,[3,t.id,-1])}else P.z3(`call selectSubtitle failed, id: ${e}, taskId: ${this.taskId}`,Ce,4125)}';
+let subChanged=false;
+if(!subSelectSource.includes(newSubCheck)){
+ if(subSelectSource.split(oldSubCheck).length!==2)throw new Error('libmedia subtitle guard patch does not match this version');
+ subSelectSource=subSelectSource.replace(oldSubCheck,()=>newSubCheck);
+ subChanged=true;
+}
+if(!subSelectSource.includes(newSubElse)){
+ if(subSelectSource.split(oldSubElse).length!==2)throw new Error('libmedia subtitle lazy init patch does not match this version');
+ subSelectSource=subSelectSource.replace(oldSubElse,()=>newSubElse);
+ subChanged=true;
+}
+if(subChanged)fs.writeFileSync(file,subSelectSource);

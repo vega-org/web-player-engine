@@ -7,11 +7,18 @@ import { normalizePlaybackError } from './errors';
 import { detectEnvironmentCapabilities } from './capabilities';
 import {initialPlaybackState} from '../core/playback-state';
 
+class MseAudioFallbackSignal extends Error {
+  constructor() {
+    super('MSE audio fallback');
+  }
+}
+
 export class LibmediaEngine implements PlayerEngine {
   private readonly options:{wasmBaseUrl?:string};
   constructor(options:{wasmBaseUrl?:string}={}){this.options=options;}
   readonly id = 'libmedia';
   private player: AVPlayer | null = null;
+  private forceDisableMse = false;
   private container: HTMLDivElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private lastViewport:{player:AVPlayer;width:number;height:number}|null=null;
@@ -135,6 +142,10 @@ export class LibmediaEngine implements PlayerEngine {
   }
 
   async load(source: MediaSourceDescriptor): Promise<void> {
+    await this.loadInternal(source, false);
+  }
+
+  private async loadInternal(source: MediaSourceDescriptor, disableMse: boolean): Promise<void> {
     if(this.isDestroyed)throw new Error('Player engine has been destroyed');
     const generation=++this.sourceGeneration;
     const superseded=()=>generation!==this.sourceGeneration||this.isDestroyed;
@@ -147,6 +158,7 @@ export class LibmediaEngine implements PlayerEngine {
     if(superseded())return;
 
     this.currentSource = source;
+    this.forceDisableMse = disableMse;
     this.emitState({
       status: 'loading',
       currentTime: 0,
@@ -185,6 +197,7 @@ export class LibmediaEngine implements PlayerEngine {
         enableWorker: false,
         enableAudioWorklet: caps.audioWorklet,
         wasmBaseUrl: this.options.wasmBaseUrl ?? 'https://cdn.jsdelivr.net/gh/zhaohappy/libmedia@1.3.1/dist',
+        ...(disableMse ? { checkUseMSE: () => false } : {}),
       });
 
       this.setupPlayerEvents(generation);
@@ -218,18 +231,12 @@ export class LibmediaEngine implements PlayerEngine {
       await this.player.load(input, loadOptions);
       if(superseded())return;
 
-      // Extract tracks once file is analyzed
-      this.extractTracks();
-      void this.refreshQualities().catch(()=>{});
-      void this.refreshAdaptiveAudio().catch(()=>{});
-      void this.refreshAdaptiveSubtitles().catch(()=>{});
-
       // Restore volume & rate before playback starts.
       this.player.setVolume(this.isMuted ? 0 : this.currentVolume);
       this.player.setPlaybackRate(this.currentPlaybackRate);
 
       // Default streams and renderers must exist before switching tracks.
-      await this.play();
+      await this.startPlayback(true);
       if(superseded())return;
       this.resizeViewport();
 
@@ -275,15 +282,19 @@ export class LibmediaEngine implements PlayerEngine {
   }
 
   async play(): Promise<void> {
+    await this.startPlayback(false);
+  }
+
+  private async startPlayback(rethrow: boolean): Promise<void> {
     await this.runTimelineOperation(async (player) => {
       if (player.isSuspended()) await player.resume();
       try {
         await player.play();
         if (!this.isSubtitleEnabled) player.setSubtitleEnable(false);
         this.extractTracks();
-      void this.refreshQualities().catch(()=>{});
-      void this.refreshAdaptiveAudio().catch(()=>{});
-      void this.refreshAdaptiveSubtitles().catch(()=>{});
+        void this.refreshQualities().catch(()=>{});
+        void this.refreshAdaptiveAudio().catch(()=>{});
+        void this.refreshAdaptiveSubtitles().catch(()=>{});
         this.emitState({
           status: 'playing',
           audioNeedsUserGesture: this.needsAudioGesture(),
@@ -293,7 +304,7 @@ export class LibmediaEngine implements PlayerEngine {
         this.emitState({ status: 'error' });
         throw err;
       }
-    });
+    }, { rethrow });
   }
 
   async unload(): Promise<void> {
@@ -391,39 +402,102 @@ export class LibmediaEngine implements PlayerEngine {
       this.emitState({qualityChanging:true});
       try{await player.selectVideo(id,true);await this.refreshQualities();}
       finally{this.emitState({qualityChanging:false});}
-    });
+    },{recoverableError:true});
   }
 
   async selectAudioTrack(trackId: number): Promise<void> {
+    let mseFallback: {
+      position: number;
+      isLive: boolean;
+      wasPaused: boolean;
+      subtitleId: number | null;
+      subtitleEnabled: boolean;
+    } | null = null;
+
     await this.runTimelineOperation(async (player) => {
       if(typeof player.isHls==='function'&&(player.isHls()||player.isDash())){
         const info=await player.getAudioList();
-        if(info?.list?.length){
-          if(!Number.isInteger(trackId)||!info.list[trackId])throw new Error(`Audio rendition ${trackId} is unavailable`);
-          if(info.selectedIndex!==trackId){
-            // Smooth switching waits for a future segment boundary and may not
-            // complete while a VOD source is starved or paused. Libmedia's
-            // immediate VOD path seeks/reconnects the rendition at current time.
-            this.emitState({status:'buffering',error:null});
-            try{await player.selectAudio(trackId,player.isLive());}
-            finally{if(this.player===player)this.emitState({status:player.getStatus()===8?'paused':'playing'});}
-          }
-          await this.refreshAdaptiveAudio();this.applySubtitleDelay(player);
-          if(this.adaptiveAudio?.selectedIndex!==trackId)throw new Error(`Audio rendition ${trackId} was not selected by libmedia`);
-          return;
+        if(!info?.list?.length){
+          if(player.getSelectedAudioStreamId()===trackId)return;
+          throw new Error('This HLS source has no selectable audio renditions.');
         }
+        if(!Number.isInteger(trackId)||!info.list[trackId])throw new Error(`Audio rendition ${trackId} is unavailable`);
+        if(info.selectedIndex!==trackId){
+          // Smooth switching waits for a future segment boundary and may not
+          // complete while a VOD source is starved or paused. Libmedia's
+          // immediate VOD path seeks/reconnects the rendition at current time.
+          this.emitState({status:'buffering',error:null});
+          try{await player.selectAudio(trackId,player.isLive());}
+          finally{if(this.player===player)this.emitState({status:player.getStatus()===8?'paused':'playing'});}
+        }
+        await this.refreshAdaptiveAudio();this.applySubtitleDelay(player);
+        if(this.adaptiveAudio?.selectedIndex!==trackId)throw new Error(`Audio rendition ${trackId} was not selected by libmedia`);
+        return;
+      }
+      if (![6, 8, 9].includes(player.getStatus())) {
+        throw new Error('Playback is not ready to switch audio tracks');
       }
       if (player.getSelectedAudioStreamId() === trackId) return;
       if (!this.cachedTracks.audio.some((track) => track.id === trackId)) {
         throw new Error(`Audio track ${trackId} is unavailable`);
       }
+      const wasPaused = player.getStatus() === 8;
+      const isLive = player.isLive();
+      const resumePosition = Number(player.currentTime) / 1000;
+      const activeSubId = this.isSubtitleEnabled ? this.activeSubtitleTrackId : null;
+      const subtitleEnabled = this.isSubtitleEnabled;
       await this.changeTrackAtCurrentTime(player, async () => {
-        await player.selectAudio(trackId);
+        try {
+          await player.selectAudio(trackId);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (
+            player.isMSE() &&
+            !this.forceDisableMse &&
+            this.currentSource &&
+            /not support mse|switch stream in mse/i.test(message)
+          ) {
+            mseFallback = {
+              position: resumePosition,
+              isLive,
+              wasPaused,
+              subtitleId: activeSubId,
+              subtitleEnabled,
+            };
+            throw new MseAudioFallbackSignal();
+          }
+          throw err;
+        }
         if (player.getSelectedAudioStreamId() !== trackId) {
           throw new Error(`Audio track ${trackId} was not selected by libmedia`);
         }
       });
-    });
+    }, { recoverableError: true });
+
+    if (mseFallback !== null && this.currentSource && !this.isDestroyed) {
+      const { position, isLive, wasPaused, subtitleId, subtitleEnabled } = mseFallback as {
+        position: number;
+        isLive: boolean;
+        wasPaused: boolean;
+        subtitleId: number | null;
+        subtitleEnabled: boolean;
+      };
+      await this.loadInternal(
+        {
+          ...this.currentSource,
+          startPosition: !isLive && position > 0 ? position : undefined,
+          audioTrackId: trackId,
+          subtitleTrackId: subtitleEnabled && subtitleId != null ? subtitleId : undefined,
+        },
+        true,
+      );
+      if (!subtitleEnabled && this.player) {
+        await this.setSubtitleEnabled(false);
+      }
+      if (wasPaused && this.player) {
+        await this.pause();
+      }
+    }
   }
 
   async selectSubtitleTrack(trackId: number): Promise<void> {
@@ -467,6 +541,9 @@ export class LibmediaEngine implements PlayerEngine {
           if(this.adaptiveSubtitles?.selectedIndex!==index)throw new Error(`Subtitle rendition ${index} was not selected by libmedia`);
         }
       } else {
+        if (![6, 8, 9].includes(player.getStatus())) {
+          throw new Error('Playback is not ready to switch subtitle tracks');
+        }
         const track = this.cachedTracks.subtitle.find((entry) => entry.id === trackId);
         if (!track) throw new Error(`Subtitle track ${trackId} is unavailable`);
         if (player.getSelectedSubtitleStreamId() === trackId) {
@@ -487,7 +564,7 @@ export class LibmediaEngine implements PlayerEngine {
       void this.refreshAdaptiveSubtitles().catch(()=>{});
       this.applySubtitleDelay(player);
       this.emitState({ subtitleEnabled: this.isSubtitleEnabled });
-    });
+    }, { recoverableError: true });
   }
 
   async setSubtitleEnabled(enabled: boolean): Promise<void> {
@@ -673,7 +750,7 @@ export class LibmediaEngine implements PlayerEngine {
       }
     }
     if(this.player!==player)return;
-    this.player=null;this.nativeAudioGestureRequired=false;
+    this.player=null;this.forceDisableMse=false;this.nativeAudioGestureRequired=false;
     this.adaptiveAudio=undefined;this.adaptiveSubtitles=undefined;
     this.activeAudioTrackId = null;
     this.activeSubtitleTrackId = null;
@@ -693,10 +770,6 @@ export class LibmediaEngine implements PlayerEngine {
 
     this.player.on(Events.LOADED, () => {
       if(!current())return;
-      this.extractTracks();
-      void this.refreshQualities().catch(()=>{});
-      void this.refreshAdaptiveAudio().catch(()=>{});
-      void this.refreshAdaptiveSubtitles().catch(()=>{});
       const durationMs = Number(this.player?.getDuration() ?? 0);
       this.emitState({
         status: 'loaded',
@@ -890,7 +963,10 @@ export class LibmediaEngine implements PlayerEngine {
     }
   }
 
-  private runTimelineOperation(operation: (player: AVPlayer) => Promise<void>): Promise<void> {
+  private runTimelineOperation(
+    operation: (player: AVPlayer) => Promise<void>,
+    options?: { rethrow?: boolean; recoverableError?: boolean },
+  ): Promise<void> {
     const player = this.player;
     const generation=this.sourceGeneration;
     if (!player) return Promise.resolve();
@@ -898,8 +974,13 @@ export class LibmediaEngine implements PlayerEngine {
       if (this.player !== player || this.isDestroyed || generation!==this.sourceGeneration) return;
       await operation(player);
     });
+    if (options?.rethrow) {
+      this.timelineOperations = pending.catch(() => {});
+      return pending;
+    }
     this.timelineOperations = pending.catch((err) => {
       const error = normalizePlaybackError(err);
+      if (options?.recoverableError) error.recoverable = true;
       this.events.onError?.(error);
       this.emitState({ error });
     });
@@ -911,26 +992,35 @@ export class LibmediaEngine implements PlayerEngine {
     if (wasPlaying) await player.pause();
     const position = player.currentTime;
     this.emitState({ status: 'buffering', error: null });
+    let reloading = false;
     try {
       await change();
       // selectAudio in 1.3.1 can reconnect without flushing queued media.
       // Public seek resets both decoders/renderers and refills subtitle cues.
       if (!player.isLive()) await player.seek(position);
+    } catch (err) {
+      if (err instanceof MseAudioFallbackSignal) {
+        reloading = true;
+        return;
+      }
+      throw err;
     } finally {
-      this.applySubtitleDelay(player);
-      if (wasPlaying) await player.play();
-      // Both seek() and unpausing restart libmedia's subtitle loop.
-      if (!this.isSubtitleEnabled) player.setSubtitleEnable(false);
-      this.extractTracks();
-      void this.refreshQualities().catch(()=>{});
-      void this.refreshAdaptiveAudio().catch(()=>{});
-      void this.refreshAdaptiveSubtitles().catch(()=>{});
-      this.emitState({
-        status: wasPlaying ? 'playing' : 'paused',
-        subtitleEnabled: this.isSubtitleEnabled,
-        audioNeedsUserGesture: this.needsAudioGesture(),
-        diagnostics: this.getDiagnostics(),
-      });
+      if (!reloading) {
+        this.applySubtitleDelay(player);
+        if (wasPlaying) await player.play();
+        // Both seek() and unpausing restart libmedia's subtitle loop.
+        if (!this.isSubtitleEnabled) player.setSubtitleEnable(false);
+        this.extractTracks();
+        void this.refreshQualities().catch(()=>{});
+        void this.refreshAdaptiveAudio().catch(()=>{});
+        void this.refreshAdaptiveSubtitles().catch(()=>{});
+        this.emitState({
+          status: wasPlaying ? 'playing' : 'paused',
+          subtitleEnabled: this.isSubtitleEnabled,
+          audioNeedsUserGesture: this.needsAudioGesture(),
+          diagnostics: this.getDiagnostics(),
+        });
+      }
     }
   }
 
