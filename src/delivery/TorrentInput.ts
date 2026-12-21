@@ -32,8 +32,9 @@ export class TorrentInput extends AVPlayer.IOLoader.CustomIOLoader {
   private options: TorrentOptions;
   private metadataTimeout: number;
   private readTimeout: number;
-  constructor(source: string, options: TorrentOptions = {}, metadataTimeout = 30_000, readTimeout = 30_000) {
-    super(); this.source=source; this.options=options; this.metadataTimeout=metadataTimeout; this.readTimeout=readTimeout;
+  private onError?: (error: Error) => void;
+  constructor(source: string, options: TorrentOptions = {}, metadataTimeout = 30_000, readTimeout = 30_000, onError?: (error: Error) => void) {
+    super(); this.source=source; this.options=options; this.metadataTimeout=metadataTimeout; this.readTimeout=readTimeout; this.onError=onError;
   }
   get ext() {return this.file?.name.split('.').pop()?.toLowerCase() || '';}
   get name() {return this.file?.name || 'Torrent';}
@@ -71,6 +72,7 @@ export class TorrentInput extends AVPlayer.IOLoader.CustomIOLoader {
       const fail = (error: Error) => {
         this.failure = new Error(`Torrent playback failed: ${error.message}`);
         rejectMetadata(this.failure);
+        this.onError?.(this.failure);
         void this.reader?.cancel(this.failure).catch(() => {});
       };
       this.client.on('error', fail);
@@ -114,6 +116,8 @@ export class TorrentInput extends AVPlayer.IOLoader.CustomIOLoader {
       return 0;
     } catch (error) {
       await this.stop();
+      // fail() already prefixed (and reported) its error; don't wrap it twice.
+      if (error === this.failure) throw error;
       throw new Error(`Torrent playback failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -144,8 +148,10 @@ export class TorrentInput extends AVPlayer.IOLoader.CustomIOLoader {
     } catch (error) {
       // Canceling the previous range during a seek must not destroy the
       // newly opened range (or the torrent client serving it).
+      if (this.failure) throw this.failure;
       if (generation !== this.readGeneration || this.controller.signal.aborted) return EOF;
       this.failure = error instanceof Error ? error : new Error(String(error));
+      this.onError?.(this.failure);
       await this.stop(); throw this.failure;
     }
   }

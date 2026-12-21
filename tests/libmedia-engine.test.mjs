@@ -14,7 +14,8 @@ async function sourceModule(path, imports = {}) {
   return dataUrl(outputText.replace(/(from\s+)(['"])([^'"]+)\2/g, (_, prefix, _quote, name) => {
     assert.ok(imports[name], `Unexpected runtime dependency: ${name}`);
     return `${prefix}${JSON.stringify(imports[name])}`;
-  }));
+  }).replace(/(import\(\s*)(['"])([^'"]+)\2(\s*\))/g, (match, prefix, _quote, name, suffix) =>
+    imports[name] ? `${prefix}${JSON.stringify(imports[name])}${suffix}` : match));
 }
 
 const mockUrl = dataUrl(`
@@ -40,7 +41,7 @@ const mockUrl = dataUrl(`
     }
     on(event, listener) { this.events.set(event, listener); }
     emit(event, ...args) { this.events.get(event)?.(...args); }
-    async load(source,options) { this.loadOptions=options; this.streams = structuredClone(AVPlayer.nextStreams); this.emit(Events.LOADED); }
+    async load(source,options) { if (AVPlayer.loadGate) await AVPlayer.loadGate; this.loadOptions=options; this.streams = structuredClone(AVPlayer.nextStreams); this.emit(Events.LOADED); }
     async play() {
       this.calls.push('play');
       if (this.started) { this.status = 6; this.subtitleEnabled = true; return; }
@@ -84,8 +85,18 @@ const mockUrl = dataUrl(`
       this.audioId = id;
       this.emit(Events.CHANGED);
     }
-    async selectSubtitle(id) {
+    // Emulates patched libmedia routing (scripts/patch-libmedia.mjs): on
+    // HLS/DASH, true = rendition index, false = stream ID, omitted = external
+    // stream IDs take the file path and anything else is a rendition index.
+    async selectSubtitle(id, rendition) {
       if (!this.started) throw new Error('Cannot switch before playback initializes streams');
+      const adaptive = !!(this.isHls?.() || this.isDash?.());
+      if (adaptive && (rendition === true || (rendition === undefined && !this.getExternalSubtitle().some(t => t.streamId === id)))) {
+        this.calls.push('rendition:' + id);
+        this.renditionIndex = id;
+        this.emit(Events.CHANGED);
+        return;
+      }
       this.calls.push('subtitle:' + id);
       this.subtitleId = id;
       this.emit(Events.CHANGED);
@@ -95,7 +106,7 @@ const mockUrl = dataUrl(`
       this.emit(Events.STREAM_UPDATE);
       return 0;
     }
-    async destroy() { this.destroyed = true; }
+    async destroy() { this.destroyCalls = (this.destroyCalls || 0) + 1; this.destroyed = true; this.status = 0; this.emit(Events.STOPPED); }
   }
 `);
 const { default: MockAVPlayer, Events } = await import(mockUrl);
@@ -470,20 +481,23 @@ test('receiver retry policy is passed to the libmedia public loader options',asy
 });
 
 
-test('HLS quality uses rendition indices, libmedia smooth switching and preserves the timeline',async()=>{
+test('HLS quality uses rendition indices, immediate switching on VOD and smooth switching on live',async()=>{
  const {engine,player,state}=await loaded();
- player.isHls=()=>true;player.isDash=()=>false;
- let selectedIndex=0;
+ player.isHls=()=>true;player.isDash=()=>false;player.isLive=()=>false;
+ let selectedIndex=0;const smoothCalls=[];
  player.getVideoList=async()=>({list:[{width:1280,height:720,frameRate:24,codec:'avc1',bandwidth:2000000},{width:1920,height:1080,frameRate:24,codec:'avc1',bandwidth:5000000}],selectedIndex});
- player.selectVideo=async(id,smooth)=>{assert.equal(smooth,true);selectedIndex=id;};
+ player.selectVideo=async(id,smooth)=>{smoothCalls.push(smooth);selectedIndex=id;};
  player.currentTime=45000n;
  await engine.refreshQualities();
  assert.deepEqual(state.qualities.map(q=>q.label),['720p','1080p']);
  await engine.selectQuality(1);
  assert.equal(state.selectedQualityId,1);assert.equal(player.currentTime,45000n);assert.equal(state.qualityChanging,false);
+ player.isLive=()=>true;
+ await engine.selectQuality(0);
+ assert.deepEqual(smoothCalls,[false,true]);
  await engine.selectQuality(99);assert.match(state.error.message,/unavailable/);
  player.selectVideo=async()=>{throw new Error('switch failed');};
- await engine.selectQuality(0);assert.match(state.error.message,/switch failed/);
+ await engine.selectQuality(1);assert.match(state.error.message,/switch failed/);
  assert.equal(state.qualityChanging,false);
  await engine.destroy();
 });
@@ -803,6 +817,332 @@ test('getDiagnostics returns safe defaults without masking the original load err
     MockAVPlayer.prototype.getDuration = originalGetDuration;
     MockAVPlayer.prototype.getStreams = originalGetStreams;
     MockAVPlayer.prototype.getExternalSubtitle = originalGetExternalSubtitle;
+    await engine.destroy();
+  }
+});
+
+test('MSE fallback reload maps target audio and external subtitles across newly allocated stream IDs', async () => {
+  const players = [];
+  const originalLoad = MockAVPlayer.prototype.load;
+  const originalSelectAudio = MockAVPlayer.prototype.selectAudio;
+  const originalIsMse = MockAVPlayer.prototype.isMSE;
+  const originalGetExt = MockAVPlayer.prototype.getExternalSubtitle;
+  const originalLoadExt = MockAVPlayer.prototype.loadExternalSubtitle;
+  let extStreamId = 902;
+  MockAVPlayer.nextStreams = tracks;
+  MockAVPlayer.prototype.isMSE = function () { return !this.options?.checkUseMSE; };
+  MockAVPlayer.prototype.getExternalSubtitle = function () {
+    return this._extSubs || [];
+  };
+  MockAVPlayer.prototype.loadExternalSubtitle = async function (sub) {
+    const id = extStreamId++;
+    this._extSubs = [...(this._extSubs || []), { source: sub.source, lang: sub.lang, title: sub.title, streamId: id }];
+    this.streams.push({ id, index: 99, mediaType: 'Subtitle', metadata: { language: sub.lang, title: sub.title }, codecparProxy: { codecId: 94225 } });
+    return 0;
+  };
+  MockAVPlayer.prototype.load = async function (source, options) {
+    players.push(this);
+    this.loadOptions = options;
+    if (players.length === 1) {
+      this.streams = structuredClone(tracks);
+    } else {
+      // Simulate AVPlayer global stream ID reallocation on the non-MSE reload.
+      this.streams = structuredClone(tracks).map(s => ({ ...s, id: s.id + 1000 }));
+      this._extSubs = (options?.externalSubtitles || []).map((s, idx) => {
+        const id = 2000 + idx;
+        this.streams.push({ id, index: 50 + idx, mediaType: 'Subtitle', metadata: { language: s.lang, title: s.title }, codecparProxy: { codecId: 94225 } });
+        return { ...s, streamId: id };
+      });
+    }
+    this.emit(Events.LOADED);
+  };
+  MockAVPlayer.prototype.selectAudio = async function (id) {
+    if (this.isMSE() && id === 99) throw new Error('select audio stream(3) not support mse');
+    return originalSelectAudio.call(this, id);
+  };
+  const engine = new LibmediaEngine();
+  const state = {};
+  engine.attach({});
+  engine.setEventListeners({ onStateChange: (partial) => Object.assign(state, partial) });
+  try {
+    await engine.load({ id: 'mse-ext-fallback', source: 'https://test.invalid/dual.mkv' });
+    await engine.loadExternalSubtitle({ source: new File(['1\n00:00:00,000 --> 00:00:02,000\nHi'], 'hi.srt'), lang: 'eng', title: 'Hi' });
+    players[0].currentTime = 30000n;
+    await engine.selectAudioTrack(99);
+    assert.equal(players.length, 2);
+    assert.equal(players[1].audioId, 1099);
+    assert.equal(players[1].subtitleId, 2000);
+    assert.equal(state.selectedAudioTrackId, 1099);
+    assert.equal(state.selectedSubtitleTrackId, 2000);
+  } finally {
+    MockAVPlayer.prototype.load = originalLoad;
+    MockAVPlayer.prototype.selectAudio = originalSelectAudio;
+    MockAVPlayer.prototype.isMSE = originalIsMse;
+    MockAVPlayer.prototype.getExternalSubtitle = originalGetExt;
+    MockAVPlayer.prototype.loadExternalSubtitle = originalLoadExt;
+    await engine.destroy();
+  }
+});
+
+test('MSE re-applies volume, mute, rate and aspect fit after play and emits duration on ended', async () => {
+  const { engine, player, state } = await loaded();
+  const applied = [];
+  const origVol = player.setVolume.bind(player);
+  const origRate = player.setPlaybackRate.bind(player);
+  const origMode = player.setRenderMode.bind(player);
+  player.isMSE = () => true;
+  player.suspended = true;
+  player.setVolume = (v) => { applied.push(['volume', v]); origVol(v); };
+  player.setPlaybackRate = (r) => { applied.push(['rate', r]); origRate(r); };
+  player.setRenderMode = (m) => { applied.push(['mode', m]); origMode(m); };
+  try {
+    engine.setMuted(true);
+    engine.setAspectFit(true);
+    engine.setPlaybackRate(5);
+    assert.equal(state.playbackRate, 2);
+    engine.setPlaybackRate(0.1);
+    assert.equal(state.playbackRate, 0.5);
+    await engine.seek(Number.NaN);
+    await engine.play();
+    assert.deepEqual(applied.slice(-3), [['volume', 0], ['rate', 0.5], ['mode', 1]]);
+    const start = engine.lastProgressAt;
+    engine.inspectProgress(start + 3500);
+    assert.equal(state.status, 'buffering');
+    player.emit(Events.ENDED);
+    assert.equal(state.status, 'ended');
+    assert.equal(state.currentTime, 120);
+  } finally {
+    await engine.destroy();
+  }
+});
+
+test('HLS external subtitle avoids colliding with rendition index 0 and filters attached_pic video tracks', async () => {
+  const { engine, player, state } = await loaded({
+    streams: [
+      ...tracks,
+      { id: 200, index: 5, mediaType: 'Video', disposition: 0x0400, metadata: { title: 'cover.jpg' }, codecparProxy: { codecId: 7, width: 300, height: 300 } },
+      { id: 0, index: 6, mediaType: 'Subtitle', metadata: { language: 'spa' }, codecparProxy: { codecId: 94225 } },
+    ],
+  });
+  try {
+    player.isHls = () => true;
+    player.isDash = () => false;
+    player.getExternalSubtitle = () => [{ source: 'https://test.invalid/spa.srt', streamId: 0 }];
+    let selectedIndex = 0;
+    player.getSubtitleList = async () => ({ list: [{ lang: 'eng', codec: 'webvtt' }, { lang: 'hin', codec: 'webvtt' }], selectedIndex });
+    player.selectSubtitle = async (id) => { selectedIndex = id; player.subtitleId = id; };
+    await engine.refreshAdaptiveSubtitles();
+    assert.equal(state.videoTracks.length, 1);
+    const renditionZero = state.subtitleTracks.find(t => t.language === 'eng');
+    const externalZero = state.subtitleTracks.find(t => t.id === 0);
+    assert.notEqual(renditionZero.id, externalZero.id);
+    assert.equal(externalZero.external, true);
+    assert.equal(renditionZero.external, false);
+    await engine.selectSubtitleTrack(renditionZero.id);
+    assert.equal(selectedIndex, 0);
+  } finally {
+    await engine.destroy();
+  }
+});
+
+test('fresh load resets isSubtitleEnabled and failed load cleans up AVPlayer and progressTimer', async () => {
+  const { engine, player } = await loaded();
+  await engine.setSubtitleEnabled(false);
+  const originalLoad = MockAVPlayer.prototype.load;
+  MockAVPlayer.nextStreams = tracks;
+  MockAVPlayer.prototype.load = async function () { throw new Error('boom'); };
+  try {
+    await assert.rejects(engine.load({ id: 'fail-cleanup', source: 'https://test.invalid/bad.mkv' }), /boom/);
+    assert.equal(MockAVPlayer.latest.destroyed, true);
+    assert.equal(engine.progressTimer, null);
+    assert.equal(engine.isSubtitleEnabled, true);
+    assert.equal(player.destroyed, true);
+  } finally {
+    MockAVPlayer.prototype.load = originalLoad;
+    await engine.destroy();
+  }
+});
+
+test('capabilities caches result and releases WebGL context', async () => {
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origNav = globalThis.navigator;
+  let lost = 0;
+  let created = 0;
+  globalThis.window = { MediaSource: function () {}, AudioContext: function () {} };
+  globalThis.document = {
+    createElement: () => {
+      created++;
+      return {
+        getContext: () => ({
+          getExtension: (name) => name === 'WEBGL_lose_context' ? { loseContext: () => { lost++; } } : null,
+        }),
+      };
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+  try {
+    const capsUrl = await sourceModule('../src/player/capabilities.ts');
+    const { detectEnvironmentCapabilities } = await import(capsUrl);
+    const a = detectEnvironmentCapabilities();
+    const b = detectEnvironmentCapabilities();
+    assert.equal(a, b);
+    assert.equal(a.webgl, true);
+    assert.equal(created, 1);
+    assert.equal(lost, 1);
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+  }
+});
+
+test('TorrentInput invokes onError and rethrows failure instead of returning EOF on mid-stream error', async () => {
+  const torrentInputUrl = await sourceModule('../src/delivery/TorrentInput.ts', {
+    '@libmedia/avplayer': dataUrl('export default { IOLoader: { CustomIOLoader: class {} } };'),
+    './torrentSource': torrentSourceUrl,
+    './TorrentStore': dataUrl('export class TorrentStore {}'),
+  });
+  const { TorrentInput } = await import(torrentInputUrl);
+  const errors = [];
+  const input = new TorrentInput('magnet:?xt=urn:btih:000', {}, 1000, 1000, (err) => errors.push(err));
+  input.file = {
+    name: 'video.mkv', path: 'video.mkv', length: 100,
+    stream: () => ({ getReader: () => ({ read: async () => { throw new Error('peer dropped'); }, cancel: async () => {} }) }),
+  };
+  await assert.rejects(() => input.read(new Uint8Array(10)), /peer dropped/);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /peer dropped/);
+});
+
+test('HLS rendition index equal to an external stream ID selects the rendition, also when re-enabling', async () => {
+  const { engine, player, state } = await loaded({
+    streams: [...tracks, { id: 1, index: 5, mediaType: 'Subtitle', metadata: { language: 'spa' }, codecparProxy: { codecId: 94225 } }],
+  });
+  try {
+    player.isHls = () => true;
+    player.isDash = () => false;
+    player.renditionIndex = 0;
+    player.getExternalSubtitle = () => [{ source: 'https://test.invalid/spa.srt', streamId: 1 }];
+    player.getSubtitleList = async () => ({ list: [{ lang: 'eng', codec: 'webvtt' }, { lang: 'hin', codec: 'webvtt' }], selectedIndex: player.renditionIndex });
+    await engine.refreshAdaptiveSubtitles();
+    const hindi = state.subtitleTracks.find(t => t.language === 'hin');
+    assert.equal(hindi.id, 200001);
+    await engine.selectSubtitleTrack(hindi.id);
+    assert.equal(player.renditionIndex, 1);
+    assert.notEqual(player.subtitleId, 1, 'external file was selected instead of the rendition');
+    assert.equal(state.selectedSubtitleTrackId, 200001);
+    assert.equal(state.error ?? null, null);
+    player.calls.length = 0;
+    await engine.setSubtitleEnabled(false);
+    await engine.setSubtitleEnabled(true);
+    assert.notEqual(player.subtitleId, 1, 're-enable selected the external file');
+    assert.equal(player.renditionIndex, 1);
+    assert.equal(state.selectedSubtitleTrackId, 200001);
+    // The external file still uses the stream path.
+    await engine.selectSubtitleTrack(1);
+    assert.equal(player.subtitleId, 1);
+    assert.equal(player.renditionIndex, 1);
+  } finally {
+    await engine.destroy();
+  }
+});
+
+test('failed load does not report ended from the STOPPED event fired by destroy', async () => {
+  MockAVPlayer.nextStreams = tracks;
+  const originalLoad = MockAVPlayer.prototype.load;
+  MockAVPlayer.prototype.load = async function () { throw new Error('boom'); };
+  const engine = new LibmediaEngine();
+  const statuses = [];
+  engine.attach({});
+  engine.setEventListeners({ onStateChange: (partial) => { if (partial.status) statuses.push(partial.status); } });
+  try {
+    await assert.rejects(engine.load({ id: 'fail', source: 'https://test.invalid/bad.mkv' }), /boom/);
+    assert.equal(MockAVPlayer.latest.destroyCalls, 1);
+    assert.equal(statuses.at(-1), 'error');
+    assert.equal(statuses.includes('ended'), false);
+  } finally {
+    MockAVPlayer.prototype.load = originalLoad;
+    await engine.destroy();
+  }
+});
+
+test('a superseded load destroys its player once', async () => {
+  MockAVPlayer.nextStreams = tracks;
+  let open;
+  MockAVPlayer.loadGate = new Promise((resolve) => { open = resolve; });
+  const engine = new LibmediaEngine();
+  engine.attach({});
+  engine.setEventListeners({});
+  try {
+    const first = engine.load({ id: 'a', source: 'https://test.invalid/a.mkv' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const firstPlayer = MockAVPlayer.latest;
+    const second = engine.load({ id: 'b', source: 'https://test.invalid/b.mkv' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    MockAVPlayer.loadGate = undefined;
+    open();
+    await Promise.all([first, second]);
+    assert.equal(firstPlayer.destroyCalls, 1);
+    assert.notEqual(MockAVPlayer.latest, firstPlayer);
+    assert.equal(MockAVPlayer.latest.destroyed, undefined);
+  } finally {
+    MockAVPlayer.loadGate = undefined;
+    await engine.destroy();
+  }
+});
+
+test('teardown does not wait forever for a hung libmedia call', async () => {
+  const { engine, player } = await loaded();
+  const previous = LibmediaEngine.cleanupWaitMs;
+  LibmediaEngine.cleanupWaitMs = 50;
+  try {
+    let hung = false;
+    player.pause = () => { hung = true; return new Promise(() => {}); };
+    void engine.pause().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(hung, true);
+    const started = Date.now();
+    await engine.unload();
+    assert.equal(player.destroyCalls, 1);
+    assert.ok(Date.now() - started < 2000);
+  } finally {
+    LibmediaEngine.cleanupWaitMs = previous;
+    await engine.destroy();
+  }
+});
+
+test('torrent open failure is reported to the host once', async () => {
+  const failure = new Error('Torrent playback failed: no peers');
+  const torrentEngineUrl = await sourceModule('../src/player/LibmediaEngine.ts', {
+    '@libmedia/avplayer': mockUrl,
+    '../core/playback-state': playbackStateUrl,
+    './errors': errorsUrl,
+    '../delivery/torrentSource': torrentSourceUrl,
+    './capabilities': dataUrl('export const detectEnvironmentCapabilities = () => ({ webCodecs: true, audioWorklet: true });'),
+    '../delivery/TorrentInput': dataUrl(`export class TorrentInput {
+      constructor(source, options, a, b, onError) { this.onError = onError; }
+      async open() { const error = globalThis.__vegaTorrentFailure; this.onError(error); throw error; }
+      async stop() {}
+    }`),
+  });
+  const { LibmediaEngine: TorrentEngine } = await import(torrentEngineUrl);
+  globalThis.__vegaTorrentFailure = failure;
+  const engine = new TorrentEngine();
+  const errors = [];
+  const errorStates = [];
+  engine.attach({});
+  engine.setEventListeners({
+    onError: (error) => errors.push(error),
+    onStateChange: (partial) => { if (partial.status === 'error') errorStates.push(partial); },
+  });
+  try {
+    await assert.rejects(engine.load({ id: 't', source: 'magnet:?xt=urn:btih:0000000000000000000000000000000000000000' }), /no peers/);
+    assert.equal(errors.length, 1);
+    assert.equal(errorStates.length, 1);
+  } finally {
+    delete globalThis.__vegaTorrentFailure;
     await engine.destroy();
   }
 });

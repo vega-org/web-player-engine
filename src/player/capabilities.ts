@@ -11,7 +11,10 @@ export interface EnvironmentCapabilities {
   audioWorklet: boolean;
 }
 
+let cachedCapabilities: EnvironmentCapabilities | null = null;
+
 export function detectEnvironmentCapabilities(): EnvironmentCapabilities {
+  if (cachedCapabilities) return cachedCapabilities;
   const hasWindow = typeof window !== 'undefined';
   const hasNavigator = typeof navigator !== 'undefined';
 
@@ -19,7 +22,10 @@ export function detectEnvironmentCapabilities(): EnvironmentCapabilities {
     if (!hasWindow || typeof document === 'undefined') return false;
     try {
       const canvas = document.createElement('canvas');
-      return !!(canvas.getContext('webgl') || canvas.getContext('experimental-webgl'));
+      const gl = (canvas.getContext('webgl') || canvas.getContext('experimental-webgl')) as WebGLRenderingContext | null;
+      if (!gl) return false;
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return true;
     } catch {
       return false;
     }
@@ -35,7 +41,7 @@ export function detectEnvironmentCapabilities(): EnvironmentCapabilities {
   const audioContext = hasWindow && (typeof window.AudioContext === 'function' || typeof (window as unknown as { webkitAudioContext?: unknown }).webkitAudioContext === 'function');
   const audioWorklet = hasWindow && typeof AudioWorkletNode === 'function';
 
-  return {
+  cachedCapabilities = {
     webCodecs,
     videoDecoder,
     audioDecoder,
@@ -47,4 +53,5 @@ export function detectEnvironmentCapabilities(): EnvironmentCapabilities {
     audioContext,
     audioWorklet,
   };
+  return cachedCapabilities;
 }

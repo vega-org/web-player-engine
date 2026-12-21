@@ -13,6 +13,7 @@ export interface MediaTrack {
   width?: number;
   height?: number;
   selected: boolean;
+  external?: boolean;
 }
 
 export interface ExternalSubtitleDescriptor {
@@ -30,6 +31,7 @@ export interface MediaSourceDescriptor {
   /** Receiver-owned access recovery can disable the engine's internal retries. */
   networkRetryCount?: number;
   torrent?: import('../delivery/torrentSource').TorrentOptions;
+  torrentEpisode?: { episodeLink?: string; episodeTitle?: string; seasonTitle?: string };
   startPosition?: number;
   audioTrackId?: number;
   subtitleTrackId?: number;
